@@ -287,10 +287,16 @@ class DockerSwarmLiveEnv:
         next_state = self.observe()
         self.current_state = next_state
 
+        step_dt = (
+            self.swarm_config.step_interval_sec
+            if self.swarm_config.step_interval_sec > 0
+            else self.mdp_config.cost.step_duration_sec
+        )
         breakdown = self.reward_fn.compute(
             next_state=next_state,
             actual_delta=actual_delta,
             was_clipped=was_clipped,
+            step_duration_sec=step_dt,
         )
 
         if self._last_all_probes_failed:
@@ -327,6 +333,9 @@ class DockerSwarmLiveEnv:
             "cpu_util": next_state.cpu_util,
             "latency_ms": next_state.latency_ms,
             "req_rate": next_state.req_rate,
+            "step_cost_usd": breakdown.step_cost_usd,
+            "hourly_cost_usd": breakdown.hourly_cost_usd,
+            "monthly_cost_usd": breakdown.monthly_cost_usd,
             "all_probes_failed": self._last_all_probes_failed,
             "consecutive_outages": self._consecutive_outages,
             "fatal_outage": fatal_outage,

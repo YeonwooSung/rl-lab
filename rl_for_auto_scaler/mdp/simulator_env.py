@@ -212,5 +212,8 @@ class DockerSwarmSimulatorEnv:
             "cpu_util": next_state.cpu_util,
             "latency_ms": next_state.latency_ms,
             "req_rate": next_state.req_rate,
+            "step_cost_usd": breakdown.step_cost_usd,
+            "hourly_cost_usd": breakdown.hourly_cost_usd,
+            "monthly_cost_usd": breakdown.monthly_cost_usd,
         }
         return next_state.to_vector(self.mdp_config), breakdown.total, terminated, truncated, info

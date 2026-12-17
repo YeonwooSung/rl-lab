@@ -1,4 +1,4 @@
-"""Configuration dataclasses for the RL Docker Swarm Auto-Scaler."""
+"""Configuration dataclasses for the RL Auto-Scaler (Docker Swarm & Kubernetes)."""
 
 from __future__ import annotations
 
@@ -6,10 +6,34 @@ from dataclasses import dataclass, field
 
 
 @dataclass
+class CostConfig:
+    """Real cloud resource pricing parameters for cost-based rewards & USD reporting."""
+
+    # Preset pricing table key:
+    # "aws_eks_fargate_seoul", "aws_eks_fargate_us_east", "gke_autopilot_seoul", or "custom"
+    provider: str = "aws_eks_fargate_seoul"
+
+    # Default per-replica resource allocation (overridden dynamically by live K8s Pod specs)
+    vcpu_per_replica: float = 0.50
+    mem_gib_per_replica: float = 0.25  # 256 MiB
+
+    # Optional explicit USD/hour overrides (takes precedence over provider preset when set)
+    vcpu_price_per_hour: float | None = None
+    mem_gib_price_per_hour: float | None = None
+
+    # Optional Spot / Preemptible capacity mix (0.0 = 100% On-Demand, 1.0 = 100% Spot)
+    spot_ratio: float = 0.0
+    spot_discount: float = 0.65
+
+    # Duration of one MDP control step in seconds for per-step USD billing calculation
+    step_duration_sec: float = 15.0
+
+
+@dataclass
 class MDPConfig:
     """MDP state, action, and reward parameters."""
 
-    # Scaling bounds for the Docker Swarm service
+    # Scaling bounds for the target service / deployment
     min_replicas: int = 1
     max_replicas: int = 10
     initial_replicas: int = 2
@@ -31,6 +55,9 @@ class MDPConfig:
     w_cost: float = 1.2
     w_churn: float = 0.12
     w_invalid_action: float = 0.08
+
+    # Real resource cost model configuration
+    cost: CostConfig = field(default_factory=CostConfig)
 
 
 @dataclass
@@ -60,6 +87,25 @@ class SwarmEnvConfig:
     episode_length: int = 60
     max_consecutive_outages: int = 10  # Terminate episode on N consecutive all-probe failures/timeouts
     outage_terminal_penalty: float = 20.0  # Extra terminal penalty applied on fatal service outage
+
+
+@dataclass
+class KubernetesEnvConfig:
+    """Parameters for connecting to a live Kubernetes cluster."""
+
+    deployment_name: str = "rl-autoscaler-web"
+    namespace: str = "default"
+    pod_label_selector: str = "app=rl-autoscaler-web"
+    service_url: str = "http://localhost:8080/work"
+    kubeconfig_path: str | None = None  # None -> in-cluster first, then default ~/.kube/config
+    kube_context: str | None = None  # Optional kubeconfig context (e.g. "orbstack", "kind-kind")
+    step_interval_sec: float = 15.0  # Aligned with metrics-server default scrape interval
+    probe_requests: int = 12
+    probe_timeout_sec: float = 3.0
+    episode_length: int = 60
+    max_consecutive_outages: int = 10
+    outage_terminal_penalty: float = 20.0
+    use_spot_node_detection: bool = True  # Detect Spot/Preemptible node labels for real cost discount
 
 
 @dataclass
@@ -100,7 +146,7 @@ class TrainConfig:
     """Top-level training configuration."""
 
     agent_type: str = "dqn"  # "dqn" or "tabular"
-    env_mode: str = "simulator"  # "simulator" or "swarm"
+    env_mode: str = "simulator"  # "simulator", "swarm", or "k8s"
     episodes: int = 350
     eval_interval: int = 25
     eval_episodes: int = 5
@@ -109,5 +155,6 @@ class TrainConfig:
     mdp: MDPConfig = field(default_factory=MDPConfig)
     simulator: SimulatorConfig = field(default_factory=SimulatorConfig)
     swarm: SwarmEnvConfig = field(default_factory=SwarmEnvConfig)
+    k8s: KubernetesEnvConfig = field(default_factory=KubernetesEnvConfig)
     dqn: DQNConfig = field(default_factory=DQNConfig)
     tabular: TabularQConfig = field(default_factory=TabularQConfig)

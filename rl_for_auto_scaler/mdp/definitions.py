@@ -19,6 +19,7 @@ import numpy as np
 import torch
 
 from ..config import MDPConfig
+from .cost_model import ResourceCostModel
 
 
 @dataclass(frozen=True)
@@ -99,13 +100,16 @@ class ActionSpace:
 
 @dataclass(frozen=True)
 class RewardBreakdown:
-    """Decomposed reward terms for interpretability and logging."""
+    """Decomposed reward terms and real USD resource cost for interpretability and logging."""
 
     total: float
     performance_term: float
     cost_term: float
     stability_term: float
     sla_violated: bool
+    step_cost_usd: float = 0.0
+    hourly_cost_usd: float = 0.0
+    monthly_cost_usd: float = 0.0
 
     def as_dict(self) -> dict[str, float | bool]:
         return {
@@ -114,20 +118,28 @@ class RewardBreakdown:
             "cost_term": self.cost_term,
             "stability_term": self.stability_term,
             "sla_violated": self.sla_violated,
+            "step_cost_usd": self.step_cost_usd,
+            "hourly_cost_usd": self.hourly_cost_usd,
+            "monthly_cost_usd": self.monthly_cost_usd,
         }
 
 
 class RewardFunction:
-    """Multi-objective MDP reward function R(s, a, s').
+    """Multi-objective MDP reward function R(s, a, s') with real cloud resource cost.
 
-    Maximizing expected cumulative discounted reward teaches the agent to:
-      1. Maintain response latency below SLA and avoid CPU saturation (Performance).
-      2. Run the minimum number of Docker Swarm replicas necessary (Cost reduction).
-      3. Avoid unnecessary replica oscillation / container churn (Stability).
+    Uses Method A (Normalized Real Cost Reward):
+      - Calculates real USD resource cost from (vCPU, Memory GiB, Spot ratio, step duration).
+      - Normalizes step cost against On-Demand max-replica cost to keep Q-value scales stable.
+      - Exposes raw USD cost metrics (step / hourly / monthly) in RewardBreakdown.
     """
 
-    def __init__(self, config: MDPConfig) -> None:
+    def __init__(
+        self,
+        config: MDPConfig,
+        cost_model: ResourceCostModel | None = None,
+    ) -> None:
         self.config = config
+        self.cost_model = cost_model or ResourceCostModel(config.cost)
         self.max_delta = max(abs(d) for d in config.action_deltas) or 1
 
     def compute(
@@ -135,6 +147,11 @@ class RewardFunction:
         next_state: AutoScalerState,
         actual_delta: int,
         was_clipped: bool,
+        *,
+        vcpu_per_replica: float | None = None,
+        mem_gib_per_replica: float | None = None,
+        spot_ratio: float | None = None,
+        step_duration_sec: float | None = None,
     ) -> RewardBreakdown:
         cfg = self.config
         latency_ratio = next_state.latency_ms / cfg.sla_latency_ms
@@ -152,9 +169,16 @@ class RewardFunction:
             overload = min(next_state.cpu_util - cfg.cpu_overload_threshold, 1.0)
             perf_term -= cfg.w_cpu_overload * overload
 
-        # 2. Resource Cost term (proportional to running replica count)
-        cost_ratio = next_state.replicas / max(1, cfg.max_replicas)
-        cost_term = -cfg.w_cost * cost_ratio
+        # 2. Real Resource Cost term (normalized USD cost for Q-learning stability)
+        cost_est = self.cost_model.estimate(
+            replicas=next_state.replicas,
+            max_replicas=cfg.max_replicas,
+            vcpu_per_replica=vcpu_per_replica,
+            mem_gib_per_replica=mem_gib_per_replica,
+            spot_ratio=spot_ratio,
+            step_duration_sec=step_duration_sec,
+        )
+        cost_term = -cfg.w_cost * cost_est.normalized_cost
 
         # 3. Stability / anti-thrashing term
         churn_ratio = abs(actual_delta) / self.max_delta
@@ -169,6 +193,9 @@ class RewardFunction:
             cost_term=float(cost_term),
             stability_term=float(stability_term),
             sla_violated=sla_violated,
+            step_cost_usd=cost_est.step_cost_usd,
+            hourly_cost_usd=cost_est.hourly_cost_usd,
+            monthly_cost_usd=cost_est.monthly_cost_usd,
         )
 
 
