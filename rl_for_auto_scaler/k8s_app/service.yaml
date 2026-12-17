@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: rl-autoscaler-web
+  namespace: default
+  labels:
+    app: rl-autoscaler-web
+spec:
+  type: LoadBalancer
+  selector:
+    app: rl-autoscaler-web
+  ports:
+    - name: http
+      protocol: TCP
+      port: 8080
+      targetPort: 8080

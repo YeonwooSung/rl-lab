@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rl-autoscaler-web
+  namespace: default
+  labels:
+    app: rl-autoscaler-web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: rl-autoscaler-web
+  template:
+    metadata:
+      labels:
+        app: rl-autoscaler-web
+    spec:
+      containers:
+        - name: web
+          image: rl-autoscaler-web:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: WORK_ITERATIONS
+              value: "30000"
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
