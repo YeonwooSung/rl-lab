@@ -257,6 +257,7 @@ class DockerSwarmLiveEnv:
             was_clipped=was_clipped,
         )
 
+        # there is no terminal state in the continuous auto-scaling problem, only truncation by episode length
         terminated = False
         truncated = self._step_idx >= self.swarm_config.episode_length
 
