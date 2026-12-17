@@ -170,6 +170,7 @@ def test_live_swarm_env_with_mocked_docker_and_http():
     mock_service.scale.side_effect = _scale_side_effect
 
     mock_container = MagicMock()
+    mock_container.attrs = {"HostConfig": {"NanoCpus": 500_000_000}}  # 0.5 vCPU limit
     mock_container.stats.return_value = {
         "cpu_stats": {
             "cpu_usage": {"total_usage": 2_000_000_000},
@@ -213,7 +214,10 @@ def test_live_swarm_env_with_mocked_docker_and_http():
         obs, info = env.reset()
         assert obs.shape == (6,)
         assert info["state"].replicas == 2
-        assert np.isclose(info["state"].cpu_util, 0.5, atol=1e-4)
+        # 0.5 cores used / 0.5 vCPU limit => 1.0 (100% of container quota)
+        assert np.isclose(info["state"].cpu_util, 1.0, atol=1e-4)
+        # 60 RPS per replica * 2 replicas => 120 cluster RPS
+        assert np.isclose(info["state"].req_rate, 120.0, atol=1e-4)
 
         # Action index 3 => delta +1 -> target replicas = 3
         next_obs, reward, terminated, truncated, step_info = env.step(3)
@@ -287,3 +291,17 @@ def test_live_swarm_env_fatal_outage_termination():
         assert info["consecutive_outages"] == 10
         assert info["fatal_outage"] is True
         assert np.isclose(reward_step_10, reward_step_9 - swarm_cfg.outage_terminal_penalty, atol=1e-5)
+
+
+def test_deploy_autoscaler_missing_checkpoint_and_online_fallback(tmp_path: Path):
+    from rl_for_auto_scaler.deploy_autoscaler import load_trained_agent
+
+    missing = tmp_path / "nonexistent.pt"
+    try:
+        load_trained_agent("dqn", missing, state_dim=6, action_dim=5, online_update=False)
+        assert False, "Expected FileNotFoundError for missing checkpoint"
+    except FileNotFoundError as exc:
+        assert "rl_for_auto_scaler.train" in str(exc)
+
+    fresh_agent = load_trained_agent("dqn", None, state_dim=6, action_dim=5, online_update=True)
+    assert isinstance(fresh_agent, DQNAgent)
