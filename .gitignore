@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# RL training artifacts (checkpoints, plots, logs)
+rl_for_auto_scaler/artifacts/
