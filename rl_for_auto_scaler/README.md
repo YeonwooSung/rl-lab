@@ -115,7 +115,9 @@ Q-Values [Q(s, -2), Q(s, -1), Q(s, 0), Q(s, +1), Q(s, +2)]
 
 ### 핵심 설계 포인트
 
-1. **Truncation 시 부트스트래핑 유지**: 오토스케일링은 종료 상태가 없는 연속 운영 문제이므로, 고정 에피소드 길이 도달(`truncated=True`) 시에도 `update()`에 `terminated=False`를 전달하여 다음 상태 가치 $\gamma Q(s', a')$가 끊기지 않고 정확히 추정되도록 합니다.
+1. **Truncation vs 치명적 장애 종료(Termination) 구분**:
+   - 정상 연속 운영 중 고정 에피소드 길이 도달(`truncated=True`) 시에는 `terminated=False`를 유지하여 다음 상태 가치 $\gamma Q(s', a')$ 부트스트래핑이 끊기지 않도록 합니다.
+   - 반면 라이브 Docker Swarm 환경(`DockerSwarmLiveEnv`)에서 **연속 10회(`max_consecutive_outages=10`) 이상 모든 HTTP 프로브가 타임아웃/실패**하면 서비스 완전 불능의 치명적 장애로 간주하여 `terminated=True`로 에피소드를 즉시 실패 종료하고 추가 터미널 페널티(`-20.0`, `outage_terminal_penalty`)를 부여합니다.
 2. **선형 $\epsilon$-greedy 탐험 감쇠**: 전체 학습 스텝의 약 55%(DQN) / 65%(Tabular) 동안 $\epsilon$을 `1.0`에서 `0.05`로 선형 감소시켜 초기에는 다양한 레플리카·트래픽 조합을 폭넓게 탐험하고 후반에는 학습된 정책을 정교화합니다.
 3. **고정 시드 검증 및 Best 체크포인트 선별**: 학습 중 탐험 노이즈와 무관하게 공정한 정책 품질을 판단하기 위해, 매 `eval_interval`(기본 25) 에피소드마다 고정 시드의 5개 검증 트래픽 시나리오에서 결정적 정책으로 평가하여 최고 성능 모델(`best_{agent}.pt`)을 자동 보관합니다.
 4. **실시간 온라인 파인튜닝 지원**: `deploy_autoscaler.py --online-update` 옵션을 사용하면 실제 Docker Swarm 운영 중에도 동일한 `select_action → env.step → agent.update` 루프로 온라인 추가 학습 후 체크포인트를 갱신할 수 있습니다.
