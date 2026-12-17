@@ -11,7 +11,9 @@ import torch
 
 from rl_for_auto_scaler.agents import DQNAgent, RuleBasedAutoScaler, TabularQAgent
 from rl_for_auto_scaler.config import (
+    CostConfig,
     DQNConfig,
+    KubernetesEnvConfig,
     MDPConfig,
     SimulatorConfig,
     SwarmEnvConfig,
@@ -22,8 +24,12 @@ from rl_for_auto_scaler.mdp import (
     AutoScalerState,
     DockerSwarmLiveEnv,
     DockerSwarmSimulatorEnv,
+    KubernetesLiveEnv,
+    ResourceCostModel,
     RewardFunction,
     StateDiscretizer,
+    parse_k8s_cpu_cores,
+    parse_k8s_memory_gib,
 )
 
 
@@ -305,3 +311,159 @@ def test_deploy_autoscaler_missing_checkpoint_and_online_fallback(tmp_path: Path
 
     fresh_agent = load_trained_agent("dqn", None, state_dim=6, action_dim=5, online_update=True)
     assert isinstance(fresh_agent, DQNAgent)
+
+
+def test_real_resource_cost_model_and_spot_discount():
+    on_demand_cfg = CostConfig(
+        provider="aws_eks_fargate_seoul",
+        vcpu_per_replica=0.50,
+        mem_gib_per_replica=0.25,
+        spot_ratio=0.0,
+        step_duration_sec=15.0,
+    )
+    model = ResourceCostModel(on_demand_cfg)
+
+    est_full = model.estimate(replicas=10, max_replicas=10)
+    est_half = model.estimate(replicas=5, max_replicas=10)
+    est_spot = model.estimate(replicas=5, max_replicas=10, spot_ratio=1.0)
+
+    assert np.isclose(est_full.normalized_cost, 1.0, atol=1e-6)
+    assert np.isclose(est_half.normalized_cost, 0.5, atol=1e-6)
+    assert est_spot.hourly_cost_usd < est_half.hourly_cost_usd
+    assert est_spot.normalized_cost < est_half.normalized_cost
+    assert np.isclose(est_half.monthly_cost_usd, est_half.hourly_cost_usd * 730.0, atol=1e-6)
+
+    # Custom pricing override
+    custom_model = ResourceCostModel(
+        CostConfig(
+            provider="custom",
+            vcpu_per_replica=1.0,
+            mem_gib_per_replica=2.0,
+            vcpu_price_per_hour=0.10,
+            mem_gib_price_per_hour=0.01,
+            step_duration_sec=3600.0,
+        )
+    )
+    est_custom = custom_model.estimate(replicas=2, max_replicas=4)
+    # 2 * (1.0*0.10 + 2.0*0.01) = $0.24/hr
+    assert np.isclose(est_custom.hourly_cost_usd, 0.24, atol=1e-6)
+    assert np.isclose(est_custom.step_cost_usd, 0.24, atol=1e-6)
+
+
+def test_k8s_quantity_parsers():
+    assert np.isclose(parse_k8s_cpu_cores("500m"), 0.5, atol=1e-6)
+    assert np.isclose(parse_k8s_cpu_cores("250000000n"), 0.25, atol=1e-6)
+    assert np.isclose(parse_k8s_cpu_cores("2"), 2.0, atol=1e-6)
+    assert np.isclose(parse_k8s_memory_gib("256Mi"), 0.25, atol=1e-6)
+    assert np.isclose(parse_k8s_memory_gib("1Gi"), 1.0, atol=1e-6)
+    assert np.isclose(parse_k8s_memory_gib("524288Ki"), 0.5, atol=1e-6)
+
+
+def test_kubernetes_live_env_scaling_cost_and_outage():
+    # Mock Deployment with 2 replicas, 250m/128Mi requests, 500m/256Mi limits
+    mock_container = MagicMock()
+    mock_container.resources.requests = {"cpu": "250m", "memory": "128Mi"}
+    mock_container.resources.limits = {"cpu": "500m", "memory": "256Mi"}
+
+    mock_dep = MagicMock()
+    mock_dep.spec.replicas = 2
+    mock_dep.status.ready_replicas = 2
+    mock_dep.spec.template.spec.containers = [mock_container]
+
+    apps_v1 = MagicMock()
+    apps_v1.read_namespaced_deployment.return_value = mock_dep
+
+    def _patch_scale(name: str, namespace: str, body: dict):
+        del name, namespace
+        mock_dep.spec.replicas = body["spec"]["replicas"]
+        mock_dep.status.ready_replicas = body["spec"]["replicas"]
+
+    apps_v1.patch_namespaced_deployment_scale.side_effect = _patch_scale
+
+    # Mock 2 Pods: 1 on SPOT node, 1 on ON_DEMAND node => spot_ratio = 0.5
+    pod_spot = MagicMock()
+    pod_spot.spec.node_name = "node-spot-1"
+    pod_od = MagicMock()
+    pod_od.spec.node_name = "node-od-1"
+    pod_list = MagicMock()
+    pod_list.items = [pod_spot, pod_od]
+
+    node_spot = MagicMock()
+    node_spot.metadata.labels = {"eks.amazonaws.com/capacityType": "SPOT"}
+    node_od = MagicMock()
+    node_od.metadata.labels = {"eks.amazonaws.com/capacityType": "ON_DEMAND"}
+
+    core_v1 = MagicMock()
+    core_v1.list_namespaced_pod.return_value = pod_list
+    core_v1.read_node.side_effect = lambda name: node_spot if name == "node-spot-1" else node_od
+
+    # Mock metrics-server: 250m CPU (50% of 500m limit), 128Mi mem (50% of 256Mi limit)
+    custom_objects = MagicMock()
+    custom_objects.list_namespaced_custom_object.return_value = {
+        "items": [
+            {"containers": [{"usage": {"cpu": "250m", "memory": "128Mi"}}]},
+            {"containers": [{"usage": {"cpu": "250m", "memory": "128Mi"}}]},
+        ]
+    }
+
+    fake_ok = MagicMock()
+    fake_ok.ok = True
+    fake_ok.headers = {"Content-Type": "application/json"}
+    fake_ok.json.return_value = {"rps": 50.0}
+
+    k8s_cfg = KubernetesEnvConfig(
+        deployment_name="rl-autoscaler-web",
+        namespace="default",
+        pod_label_selector="app=rl-autoscaler-web",
+        service_url="http://localhost:8080/work",
+        step_interval_sec=0.0,
+        probe_requests=3,
+        probe_timeout_sec=1.0,
+        episode_length=30,
+        max_consecutive_outages=10,
+        outage_terminal_penalty=20.0,
+    )
+
+    env = KubernetesLiveEnv(
+        mdp_config=MDPConfig(),
+        k8s_env_config=k8s_cfg,
+        apps_v1=apps_v1,
+        core_v1=core_v1,
+        custom_objects=custom_objects,
+    )
+
+    with patch("rl_for_auto_scaler.mdp.k8s_env.requests.get", return_value=fake_ok):
+        obs, info = env.reset()
+        assert obs.shape == (6,)
+        assert info["state"].replicas == 2
+        assert np.isclose(info["state"].cpu_util, 0.5, atol=1e-4)
+        assert np.isclose(info["state"].mem_util, 0.5, atol=1e-4)
+        assert np.isclose(info["state"].req_rate, 100.0, atol=1e-4)
+
+        # Action index 3 => delta +1 -> target replicas = 3
+        next_obs, reward, terminated, truncated, step_info = env.step(3)
+        assert next_obs.shape == (6,)
+        assert terminated is False and truncated is False
+        assert step_info["replicas"] == 3
+        assert np.isclose(step_info["spot_ratio"], 0.5, atol=1e-6)
+        assert np.isclose(step_info["vcpu_per_replica"], 0.25, atol=1e-6)
+        assert np.isclose(step_info["mem_gib_per_replica"], 0.125, atol=1e-6)
+        assert step_info["monthly_cost_usd"] > 0.0
+        apps_v1.patch_namespaced_deployment_scale.assert_called_once_with(
+            name="rl-autoscaler-web",
+            namespace="default",
+            body={"spec": {"replicas": 3}},
+        )
+
+    # Verify 10 consecutive HTTP probe timeouts terminate K8s episode with fatal penalty
+    with patch("rl_for_auto_scaler.mdp.k8s_env.requests.get", side_effect=requests.Timeout):
+        prev_reward = 0.0
+        for expected in range(1, 10):
+            _, prev_reward, terminated, truncated, step_info = env.step(2)
+            assert terminated is False and truncated is False
+            assert step_info["consecutive_outages"] == expected
+
+        _, terminal_reward, terminated, truncated, step_info = env.step(2)
+        assert terminated is True and truncated is False
+        assert step_info["fatal_outage"] is True
+        assert np.isclose(terminal_reward, prev_reward - k8s_cfg.outage_terminal_penalty, atol=1e-5)
