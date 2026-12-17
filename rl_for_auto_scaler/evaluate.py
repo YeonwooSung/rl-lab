@@ -13,8 +13,8 @@ from pathlib import Path
 import numpy as np
 
 from .agents import BaseAgent, DQNAgent, RuleBasedAutoScaler, TabularQAgent
-from .config import DQNConfig, MDPConfig, SimulatorConfig, TabularQConfig
-from .mdp import DockerSwarmSimulatorEnv
+from .config import CostConfig, DQNConfig, MDPConfig, SimulatorConfig, TabularQConfig
+from .mdp import CLOUD_PRICING_PRESETS, DockerSwarmSimulatorEnv
 
 
 def rollout_policy(
@@ -26,6 +26,8 @@ def rollout_policy(
     returns: list[float] = []
     replicas_all: list[float] = []
     latencies_all: list[float] = []
+    hourly_costs_all: list[float] = []
+    monthly_costs_all: list[float] = []
     sla_viol_rates: list[float] = []
     scaling_counts: list[int] = []
     sample_trace: dict[str, list[float]] = {}
@@ -50,6 +52,8 @@ def rollout_policy(
             reps.append(float(info["replicas"]))
             lats.append(float(info["latency_ms"]))
             rps_list.append(float(info["req_rate"]))
+            hourly_costs_all.append(float(info.get("hourly_cost_usd", 0.0)))
+            monthly_costs_all.append(float(info.get("monthly_cost_usd", 0.0)))
             violations += int(bool(info["sla_violated"]))
             changes += int(info["action_delta"] != 0)
 
@@ -69,6 +73,8 @@ def rollout_policy(
     summary = {
         "mean_return": float(np.mean(returns)),
         "mean_replicas": float(np.mean(replicas_all)),
+        "mean_hourly_cost_usd": float(np.mean(hourly_costs_all)),
+        "mean_monthly_cost_usd": float(np.mean(monthly_costs_all)),
         "sla_violation_pct": float(np.mean(sla_viol_rates)),
         "mean_latency_ms": float(np.mean(latencies_all)),
         "p95_latency_ms": float(np.percentile(latencies_all, 95)),
@@ -128,11 +134,25 @@ def main() -> None:
         choices=["mixed", "diurnal", "bursty", "step"],
         default="mixed",
     )
+    parser.add_argument(
+        "--cost-provider",
+        choices=[*sorted(CLOUD_PRICING_PRESETS.keys()), "custom"],
+        default="aws_eks_fargate_seoul",
+    )
+    parser.add_argument("--vcpu-per-replica", type=float, default=0.50)
+    parser.add_argument("--mem-gib-per-replica", type=float, default=0.25)
+    parser.add_argument("--spot-ratio", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--plot-out", type=str, default="rl_for_auto_scaler/artifacts/eval_comparison.png")
     args = parser.parse_args()
 
-    mdp_cfg = MDPConfig()
+    cost_cfg = CostConfig(
+        provider=args.cost_provider,
+        vcpu_per_replica=args.vcpu_per_replica,
+        mem_gib_per_replica=args.mem_gib_per_replica,
+        spot_ratio=args.spot_ratio,
+    )
+    mdp_cfg = MDPConfig(cost=cost_cfg)
     sim_cfg = SimulatorConfig(episode_length=args.episode_length, traffic_profile=args.traffic_profile)
     sample_env = DockerSwarmSimulatorEnv(mdp_config=mdp_cfg, sim_config=sim_cfg, seed=args.seed)
 
@@ -159,9 +179,9 @@ def main() -> None:
         results[name] = summary
         traces[name] = trace
 
-    print("\n=== Auto-Scaler Policy Evaluation Summary ===")
+    print(f"\n=== Auto-Scaler Policy Evaluation Summary (pricing={args.cost_provider}) ===")
     header = (
-        f"{'Policy':<15} | {'Return':>8} | {'Replicas':>8} | "
+        f"{'Policy':<15} | {'Return':>8} | {'Replicas':>8} | {'$/Month':>9} | "
         f"{'SLA Viol%':>9} | {'Mean ms':>8} | {'P95 ms':>8} | {'Actions':>7}"
     )
     print(header)
@@ -169,20 +189,23 @@ def main() -> None:
     for name, m in results.items():
         print(
             f"{name:<15} | {m['mean_return']:8.2f} | {m['mean_replicas']:8.2f} | "
+            f"${m['mean_monthly_cost_usd']:8.2f} | "
             f"{m['sla_violation_pct']:8.2f}% | {m['mean_latency_ms']:8.1f} | "
             f"{m['p95_latency_ms']:8.1f} | {m['scaling_actions']:7.1f}"
         )
 
     base_rep = results["Rule-Based"]["mean_replicas"]
+    base_mo = results["Rule-Based"]["mean_monthly_cost_usd"]
     base_sla = results["Rule-Based"]["sla_violation_pct"]
     for name, m in results.items():
         if name == "Rule-Based":
             continue
         cost_diff_pct = 100.0 * (base_rep - m["mean_replicas"]) / max(base_rep, 1e-6)
+        monthly_savings = base_mo - m["mean_monthly_cost_usd"]
         sla_diff = base_sla - m["sla_violation_pct"]
         print(
             f"\n[{name} vs Rule-Based] "
-            f"Replica Cost Reduction: {cost_diff_pct:+.1f}% | "
+            f"Cost Reduction: {cost_diff_pct:+.1f}% (${monthly_savings:+.2f}/month) | "
             f"SLA Violation Reduction: {sla_diff:+.2f} percentage points"
         )
 

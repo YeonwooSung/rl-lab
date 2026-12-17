@@ -24,13 +24,20 @@ import numpy as np
 
 from .agents import BaseAgent, DQNAgent, RuleBasedAutoScaler, TabularQAgent
 from .config import (
+    CostConfig,
     DQNConfig,
+    KubernetesEnvConfig,
     MDPConfig,
     SimulatorConfig,
     SwarmEnvConfig,
     TabularQConfig,
 )
-from .mdp import DockerSwarmLiveEnv, DockerSwarmSimulatorEnv
+from .mdp import (
+    CLOUD_PRICING_PRESETS,
+    DockerSwarmLiveEnv,
+    DockerSwarmSimulatorEnv,
+    KubernetesLiveEnv,
+)
 
 
 def build_agent(
@@ -60,6 +67,7 @@ def run_eval_episodes(
     mean_replicas: list[float] = []
     sla_rates: list[float] = []
     mean_latencies: list[float] = []
+    mean_monthly_costs: list[float] = []
     churn_counts: list[int] = []
 
     for i in range(num_episodes):
@@ -69,6 +77,7 @@ def run_eval_episodes(
         ep_ret = 0.0
         reps: list[int] = []
         lats: list[float] = []
+        monthly_costs: list[float] = []
         violations = 0
         churn = 0
 
@@ -79,6 +88,7 @@ def run_eval_episodes(
             ep_ret += reward
             reps.append(int(info["replicas"]))
             lats.append(float(info["latency_ms"]))
+            monthly_costs.append(float(info.get("monthly_cost_usd", 0.0)))
             violations += int(bool(info["sla_violated"]))
             churn += int(info["action_delta"] != 0)
 
@@ -87,6 +97,7 @@ def run_eval_episodes(
         mean_replicas.append(float(np.mean(reps)))
         sla_rates.append(100.0 * violations / steps)
         mean_latencies.append(float(np.mean(lats)))
+        mean_monthly_costs.append(float(np.mean(monthly_costs)))
         churn_counts.append(churn)
 
     return {
@@ -94,6 +105,7 @@ def run_eval_episodes(
         "mean_replicas": float(np.mean(mean_replicas)),
         "sla_violation_pct": float(np.mean(sla_rates)),
         "mean_latency_ms": float(np.mean(mean_latencies)),
+        "mean_monthly_cost_usd": float(np.mean(mean_monthly_costs)),
         "mean_scaling_actions": float(np.mean(churn_counts)),
     }
 
@@ -137,10 +149,20 @@ def save_training_plot(history: list[dict[str, Any]], out_path: Path) -> None:
 
 
 def train(args: argparse.Namespace) -> tuple[BaseAgent, dict[str, Any]]:
+    cost_cfg = CostConfig(
+        provider=args.cost_provider,
+        vcpu_per_replica=args.vcpu_per_replica,
+        mem_gib_per_replica=args.mem_gib_per_replica,
+        vcpu_price_per_hour=args.vcpu_price,
+        mem_gib_price_per_hour=args.mem_price,
+        spot_ratio=args.spot_ratio,
+        step_duration_sec=args.step_interval,
+    )
     mdp_cfg = MDPConfig(
         min_replicas=args.min_replicas,
         max_replicas=args.max_replicas,
         sla_latency_ms=args.sla_ms,
+        cost=cost_cfg,
     )
     sim_cfg = SimulatorConfig(
         episode_length=args.episode_length,
@@ -152,11 +174,23 @@ def train(args: argparse.Namespace) -> tuple[BaseAgent, dict[str, Any]]:
         step_interval_sec=args.step_interval,
         episode_length=args.episode_length,
     )
+    k8s_cfg = KubernetesEnvConfig(
+        deployment_name=args.deployment_name,
+        namespace=args.namespace,
+        pod_label_selector=args.pod_selector,
+        service_url=args.service_url,
+        kubeconfig_path=args.kubeconfig,
+        kube_context=args.kube_context,
+        step_interval_sec=args.step_interval,
+        episode_length=args.episode_length,
+    )
 
     if args.env == "simulator":
         env: Any = DockerSwarmSimulatorEnv(mdp_config=mdp_cfg, sim_config=sim_cfg, seed=args.seed)
-    else:
+    elif args.env == "swarm":
         env = DockerSwarmLiveEnv(mdp_config=mdp_cfg, swarm_config=swarm_cfg)
+    else:
+        env = KubernetesLiveEnv(mdp_config=mdp_cfg, k8s_env_config=k8s_cfg)
 
     dqn_cfg = DQNConfig(
         learning_rate=args.lr,
@@ -191,6 +225,7 @@ def train(args: argparse.Namespace) -> tuple[BaseAgent, dict[str, Any]]:
             "[Baseline: Rule-Based] "
             f"return={base_metrics['mean_return']:.2f} | "
             f"replicas={base_metrics['mean_replicas']:.2f} | "
+            f"cost=${base_metrics['mean_monthly_cost_usd']:.2f}/mo | "
             f"sla_viol={base_metrics['sla_violation_pct']:.1f}% | "
             f"latency={base_metrics['mean_latency_ms']:.1f}ms"
         )
@@ -204,6 +239,7 @@ def train(args: argparse.Namespace) -> tuple[BaseAgent, dict[str, Any]]:
         ep_return = 0.0
         reps: list[int] = []
         lats: list[float] = []
+        monthly_costs: list[float] = []
         losses: list[float] = []
         violations = 0
 
@@ -222,6 +258,7 @@ def train(args: argparse.Namespace) -> tuple[BaseAgent, dict[str, Any]]:
             ep_return += reward
             reps.append(int(info["replicas"]))
             lats.append(float(info["latency_ms"]))
+            monthly_costs.append(float(info.get("monthly_cost_usd", 0.0)))
             violations += int(bool(info["sla_violated"]))
 
         steps = max(1, len(reps))
@@ -229,6 +266,7 @@ def train(args: argparse.Namespace) -> tuple[BaseAgent, dict[str, Any]]:
             "episode": ep,
             "return": float(ep_return),
             "mean_replicas": float(np.mean(reps)),
+            "mean_monthly_cost_usd": float(np.mean(monthly_costs)),
             "sla_violation_pct": float(100.0 * violations / steps),
             "mean_latency_ms": float(np.mean(lats)),
             "mean_loss": float(np.mean(losses)) if losses else 0.0,
@@ -247,6 +285,7 @@ def train(args: argparse.Namespace) -> tuple[BaseAgent, dict[str, Any]]:
                     f"train_ret={ep_return:7.2f} eps={ep_record['epsilon']:.2f} | "
                     f"eval_ret={eval_res['mean_return']:7.2f} "
                     f"replicas={eval_res['mean_replicas']:.2f} "
+                    f"cost=${eval_res['mean_monthly_cost_usd']:6.2f}/mo "
                     f"sla_viol={eval_res['sla_violation_pct']:4.1f}% "
                     f"lat={eval_res['mean_latency_ms']:5.1f}ms"
                 )
@@ -279,9 +318,9 @@ def train(args: argparse.Namespace) -> tuple[BaseAgent, dict[str, Any]]:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train PyTorch Q-Learning Docker Swarm Auto-Scaler")
+    parser = argparse.ArgumentParser(description="Train PyTorch Q-Learning Auto-Scaler (Swarm / K8s)")
     parser.add_argument("--agent", choices=["dqn", "tabular"], default="dqn")
-    parser.add_argument("--env", choices=["simulator", "swarm"], default="simulator")
+    parser.add_argument("--env", choices=["simulator", "swarm", "k8s"], default="simulator")
     parser.add_argument("--episodes", type=int, default=300)
     parser.add_argument("--episode-length", type=int, default=200)
     parser.add_argument("--eval-interval", type=int, default=25)
@@ -296,9 +335,27 @@ def parse_args() -> argparse.Namespace:
         choices=["mixed", "diurnal", "bursty", "step"],
         default="mixed",
     )
+    # Real cloud resource cost parameters
+    parser.add_argument(
+        "--cost-provider",
+        choices=[*sorted(CLOUD_PRICING_PRESETS.keys()), "custom"],
+        default="aws_eks_fargate_seoul",
+    )
+    parser.add_argument("--vcpu-per-replica", type=float, default=0.50)
+    parser.add_argument("--mem-gib-per-replica", type=float, default=0.25)
+    parser.add_argument("--vcpu-price", type=float, default=None, help="Override USD/vCPU-hr")
+    parser.add_argument("--mem-price", type=float, default=None, help="Override USD/GiB-hr")
+    parser.add_argument("--spot-ratio", type=float, default=0.0, help="Spot capacity ratio [0, 1]")
+
+    # Docker Swarm / Kubernetes live environment options
     parser.add_argument("--service-name", default="rl_autoscaler_web")
     parser.add_argument("--service-url", default="http://localhost:8080/work")
-    parser.add_argument("--step-interval", type=float, default=10.0)
+    parser.add_argument("--deployment-name", default="rl-autoscaler-web")
+    parser.add_argument("--namespace", default="default")
+    parser.add_argument("--pod-selector", default="app=rl-autoscaler-web")
+    parser.add_argument("--kubeconfig", default=None)
+    parser.add_argument("--kube-context", default=None)
+    parser.add_argument("--step-interval", type=float, default=15.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save-dir", default="rl_for_auto_scaler/artifacts")
     parser.add_argument("--no-plot", action="store_true")
