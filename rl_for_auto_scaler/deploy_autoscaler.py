@@ -27,9 +27,10 @@ logger = logging.getLogger(__name__)
 
 def load_trained_agent(
     agent_type: str,
-    checkpoint: str | Path,
+    checkpoint: str | Path | None,
     state_dim: int,
     action_dim: int,
+    online_update: bool = False,
 ) -> BaseAgent:
     if agent_type == "dqn":
         agent: BaseAgent = DQNAgent(state_dim=state_dim, action_dim=action_dim, config=DQNConfig())
@@ -37,14 +38,35 @@ def load_trained_agent(
         agent = TabularQAgent(action_dim=action_dim, config=TabularQConfig())
     else:
         raise ValueError(f"Unknown agent_type: {agent_type}")
-    agent.load(checkpoint)
+
+    if checkpoint is None:
+        if not online_update:
+            raise FileNotFoundError(
+                "No --checkpoint provided. Supply a trained checkpoint or pass --online-update to start from scratch."
+            )
+        logger.warning("No checkpoint provided; starting fresh %s agent with --online-update.", agent_type)
+        return agent
+
+    ckpt_path = Path(checkpoint)
+    if not ckpt_path.exists():
+        raise FileNotFoundError(
+            f"Checkpoint not found: '{ckpt_path}'.\n"
+            f"Run offline pre-training first to generate it:\n"
+            f"  uv run python3 -m rl_for_auto_scaler.train --agent {agent_type} --episodes 300\n"
+            f"(Or omit --checkpoint and pass --online-update to learn online from scratch.)"
+        )
+    agent.load(ckpt_path)
     return agent
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run RL Auto-Scaler on a live Docker Swarm service")
     parser.add_argument("--agent", choices=["dqn", "tabular"], default="dqn")
-    parser.add_argument("--checkpoint", required=True, help="Path to trained .pt model checkpoint")
+    parser.add_argument(
+        "--checkpoint",
+        default=None,
+        help="Path to trained .pt model checkpoint (optional only when --online-update is set)",
+    )
     parser.add_argument("--service-name", default="rl_autoscaler_web")
     parser.add_argument("--service-url", default="http://localhost:8080/work")
     parser.add_argument("--step-interval", type=float, default=10.0)
@@ -69,7 +91,17 @@ def main() -> None:
     )
 
     env = DockerSwarmLiveEnv(mdp_config=mdp_cfg, swarm_config=swarm_cfg)
-    agent = load_trained_agent(args.agent, args.checkpoint, env.state_dim, env.action_dim)
+    try:
+        agent = load_trained_agent(
+            args.agent,
+            args.checkpoint,
+            env.state_dim,
+            env.action_dim,
+            online_update=args.online_update,
+        )
+    except FileNotFoundError as exc:
+        logger.error("%s", exc)
+        sys.exit(1)
 
     running = True
 
@@ -137,7 +169,10 @@ def main() -> None:
             break
 
     if args.online_update and not args.dry_run:
-        updated_path = Path(args.checkpoint).with_stem(Path(args.checkpoint).stem + "_online")
+        if args.checkpoint:
+            updated_path = Path(args.checkpoint).with_stem(Path(args.checkpoint).stem + "_online")
+        else:
+            updated_path = Path("rl_for_auto_scaler/artifacts") / f"online_{args.agent}.pt"
         agent.save(updated_path)
         logger.info("Saved online-updated checkpoint to %s", updated_path)
 
