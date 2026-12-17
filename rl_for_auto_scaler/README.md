@@ -1,0 +1,119 @@
+# RL Auto-Scaler for Docker Swarm (PyTorch Q-Learning & MDP)
+
+PyTorch 기반 **Q-Learning (Double DQN & Tabular Q-Learning)** 과 **마르코프 의사 결정 과정(MDP)** 을 이용해 Docker Swarm 서비스의 레플리카 수를 자동 스케일링하여 **인프라 비용(레플리카 수)을 최소화**하면서 **SLA 성능(응답 지연시간/CPU 여유율)을 유지·향상**시키는 강화학습 오토스케일러입니다.
+
+---
+
+## 1. MDP(마르코프 의사 결정 과정) 설계
+
+$$\mathcal{M} = (\mathcal{S}, \mathcal{A}, P, R, \gamma)$$
+
+- **상태 공간 $\mathcal{S} \in [0, 1]^6$** (`mdp/definitions.py` - `AutoScalerState`)
+  1. `replicas_norm`: 현재 레플리카 수 (`[min_replicas, max_replicas]` 정규화)
+  2. `cpu_norm`: 서비스 컨테이너 평균 CPU 사용률
+  3. `mem_norm`: 서비스 컨테이너 평균 메모리 사용률
+  4. `latency_ratio`: SLA 목표 지연시간 대비 현재 응답시간 비율 (`latency_ms / sla_latency_ms`)
+  5. `req_norm`: 현재 초당 요청 수(RPS) 정규화 값
+  6. `req_trend`: 직전 스텝 대비 트래픽 변화율 (급증/급감 추세 반영 -> 선제적 스케일링 가능)
+
+- **행동 공간 $\mathcal{A}$** (`ActionSpace`)
+  - 이산 레플리카 증감 행동: `{-2, -1, 0, +1, +2}` (최소/최대 레플리카 범위로 클리핑)
+
+- **보상 함수 $R(s, a, s')$** (`RewardFunction`)
+  - **성능(SLA) 항**: 응답 지연시간이 SLA 이하이면 보너스(`+1.0`), 초과 시 위반 페널티 및 초과 지연 비례 페널티, CPU 과부하(`> 80%`) 페널티
+  - **비용(Cost) 항**: 실행 중인 레플리카 비율에 비례하는 음의 보상 (`-w_cost * replicas / max_replicas`)
+  - **안정성(Stability) 항**: 불필요한 잦은 스케일링(Thrashing) 및 경계 초과 행동에 대한 소폭 페널티
+
+- **Q-Learning 업데이트 (PyTorch)**
+  - **Double DQN (`agents/dqn.py`)**: PyTorch `nn.Module` Q-네트워크, Experience Replay Buffer, Target Network(Polyak Soft Update), Huber(Smooth L1) Loss로 Bellman 최적 방정식 학습:
+    $$y_t = r_t + \gamma Q_{\theta^-}\Big(s_{t+1}, \arg\max_{a'} Q_\theta(s_{t+1}, a')\Big)$$
+  - **Tabular Q-Learning (`agents/tabular_q.py`)**: PyTorch `torch.Tensor` Q-테이블과 이산화된 MDP 상태로 표준 Q-러닝 업데이트 수행:
+    $$Q(s_t, a_t) \leftarrow Q(s_t, a_t) + \alpha \left[ r_t + \gamma \max_{a'} Q(s_{t+1}, a') - Q(s_t, a_t) \right]$$
+
+---
+
+## 2. 디렉토리 구조
+
+```text
+rl_for_auto_scaler/
+├── config.py               # MDP, 시뮬레이터, Docker Swarm, DQN/Tabular 하이퍼파라미터
+├── mdp/
+│   ├── definitions.py      # AutoScalerState, ActionSpace, RewardFunction, StateDiscretizer
+│   ├── simulator_env.py    # 오프라인 고속 학습용 Docker Swarm 시뮬레이터 (웜업 지연, 큐잉 지연, 트래픽 패턴)
+│   └── swarm_env.py        # 실제 Docker Swarm SDK 연동 환경 (service.scale, container stats, HTTP probe)
+├── agents/
+│   ├── base.py             # BaseAgent 인터페이스 및 임계값 기반 RuleBasedAutoScaler 베이스라인
+│   ├── dqn.py              # PyTorch Double DQN 에이전트 (QNetwork, ReplayBuffer)
+│   └── tabular_q.py        # PyTorch Tensor 기반 Tabular Q-Learning 에이전트
+├── swarm_app/
+│   ├── app.py              # CPU 부하 시뮬레이션 가능한 샘플 Flask 마이크로서비스
+│   ├── Dockerfile          # 샘플 서비스 컨테이너 이미지 정의
+│   ├── docker-stack.yml    # Docker Swarm Stack 배포 매니페스트
+│   └── load_generator.py   # 파형/버스트 트래픽 부하 생성기
+├── train.py                # 시뮬레이터 또는 라이브 Swarm 학습 스크립트
+├── evaluate.py             # 학습된 RL 정책 vs 규칙 기반 베이스라인 비교 평가 및 차트 생성
+├── deploy_autoscaler.py    # 학습된 모델을 실제 Docker Swarm에 적용하는 실시간 오토스케일러
+└── tests/
+    └── test_autoscaler.py  # 단위 및 통합 테스트
+```
+
+---
+
+## 3. 빠른 시작 (로컬 시뮬레이터 학습 및 평가)
+
+워크스페이스 루트(`rl-lab/`)에서 실행합니다.
+
+```bash
+# 1) PyTorch Double DQN 학습 (오프라인 Swarm 시뮬레이터)
+python3 -m rl_for_auto_scaler.train --agent dqn --episodes 300
+
+# 2) PyTorch Tabular Q-Learning 학습 (비교용)
+python3 -m rl_for_auto_scaler.train --agent tabular --episodes 500
+
+# 3) 규칙 기반(Rule-Based) 베이스라인 vs RL 모델 비용/성능 비교 평가
+python3 -m rl_for_auto_scaler.evaluate \
+  --dqn-checkpoint rl_for_auto_scaler/artifacts/best_dqn.pt \
+  --tabular-checkpoint rl_for_auto_scaler/artifacts/best_tabular.pt
+```
+
+---
+
+## 4. 실제 Docker Swarm 환경 배포 및 실행
+
+```bash
+# 1) Docker Swarm 초기화 (이미 활성화되어 있으면 생략)
+docker swarm init
+
+# 2) 샘플 웹 서비스 이미지 빌드
+docker build -t rl-autoscaler-web:latest rl_for_auto_scaler/swarm_app
+
+# 3) Docker Swarm 스택 배포 (서비스명: rl_autoscaler_web)
+docker stack deploy -c rl_for_auto_scaler/swarm_app/docker-stack.yml rl_autoscaler
+docker service ls
+
+# 4) (별도 터미널) 동적 트래픽 부하 생성기 실행
+python3 rl_for_auto_scaler/swarm_app/load_generator.py --url http://localhost:8080/work --pattern wave
+
+# 5) 학습된 PyTorch DQN 모델로 실제 Docker Swarm 실시간 오토스케일링 실행
+python3 -m rl_for_auto_scaler.deploy_autoscaler \
+  --agent dqn \
+  --checkpoint rl_for_auto_scaler/artifacts/best_dqn.pt \
+  --service-name rl_autoscaler_web \
+  --service-url http://localhost:8080/work \
+  --step-interval 10
+
+# (선택) 실제 Swarm 환경에서 온라인 Q-Learning 파인튜닝을 활성화하려면 --online-update 추가
+```
+
+종료 후 스택 정리:
+```bash
+docker stack rm rl_autoscaler
+```
+
+---
+
+## 5. 테스트 실행
+
+```bash
+python3 -m pytest rl_for_auto_scaler/tests/test_autoscaler.py -v
+```
