@@ -58,6 +58,8 @@ class SwarmEnvConfig:
     probe_requests: int = 12  # Number of HTTP probes to measure latency & RPS
     probe_timeout_sec: float = 3.0
     episode_length: int = 60
+    max_consecutive_outages: int = 10  # Terminate episode on N consecutive all-probe failures/timeouts
+    outage_terminal_penalty: float = 20.0  # Extra terminal penalty applied on fatal service outage
 
 
 @dataclass

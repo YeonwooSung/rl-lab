@@ -55,6 +55,8 @@ class DockerSwarmLiveEnv:
 
         self._step_idx: int = 0
         self._prev_rps: float = 0.0
+        self._consecutive_outages: int = 0
+        self._last_all_probes_failed: bool = False
         self.current_state: AutoScalerState | None = None
 
     def _get_service(self):
@@ -143,13 +145,13 @@ class DockerSwarmLiveEnv:
             return 0.0, 0.0
         return float(np.mean(cpu_vals)), float(np.mean(mem_vals))
 
-    def _probe_http_metrics(self) -> tuple[float, float]:
-        """Send concurrent HTTP requests to measure p95 latency (ms) and effective RPS."""
+    def _probe_http_metrics(self) -> tuple[float, float, bool]:
+        """Send concurrent HTTP requests to measure p95 latency (ms), RPS, and total outage flag."""
         url = self.swarm_config.service_url
         n_req = max(1, self.swarm_config.probe_requests)
         timeout = self.swarm_config.probe_timeout_sec
 
-        def _single_probe() -> tuple[float, float | None]:
+        def _single_probe() -> tuple[float, float | None, bool]:
             t0 = time.perf_counter()
             try:
                 resp = requests.get(url, timeout=timeout)
@@ -160,34 +162,41 @@ class DockerSwarmLiveEnv:
                     data = resp.json()
                     if isinstance(data, dict) and "rps" in data:
                         reported_rps = float(data["rps"])
-                return elapsed_ms, reported_rps
+                return elapsed_ms, reported_rps, False
             except requests.RequestException:
-                return timeout * 1000.0, None
+                return timeout * 1000.0, None, True
 
         t_start = time.perf_counter()
         latencies: list[float] = []
         reported_rps_vals: list[float] = []
+        failed_probes = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, n_req)) as pool:
-            for lat_ms, rps_val in pool.map(lambda _: _single_probe(), range(n_req)):
+            for lat_ms, rps_val, failed in pool.map(lambda _: _single_probe(), range(n_req)):
                 latencies.append(lat_ms)
-                if rps_val is not None:
+                if failed:
+                    failed_probes += 1
+                elif rps_val is not None:
                     reported_rps_vals.append(rps_val)
         wall_sec = max(time.perf_counter() - t_start, 1e-3)
 
+        all_probes_failed = failed_probes == n_req
         p95_latency = float(np.percentile(latencies, 95))
-        if reported_rps_vals:
+        if all_probes_failed:
+            estimated_rps = 0.0
+        elif reported_rps_vals:
             # Aggregate per-replica RPS estimate if service reports it
             estimated_rps = float(np.mean(reported_rps_vals))
         else:
-            estimated_rps = float(n_req / wall_sec)
-        return p95_latency, estimated_rps
+            estimated_rps = float((n_req - failed_probes) / wall_sec)
+        return p95_latency, estimated_rps, all_probes_failed
 
     def observe(self) -> AutoScalerState:
         """Read the current Markov state directly from Docker Swarm."""
         service = self._get_service()
         replicas = self._get_current_replicas(service)
         cpu_util, mem_util = self._collect_container_utilization()
-        latency_ms, req_rate = self._probe_http_metrics()
+        latency_ms, req_rate, all_probes_failed = self._probe_http_metrics()
+        self._last_all_probes_failed = all_probes_failed
         req_trend = float(
             (req_rate - self._prev_rps) / max(self.mdp_config.max_expected_rps, 1.0)
         )
@@ -205,6 +214,8 @@ class DockerSwarmLiveEnv:
     def reset(self, seed: int | None = None) -> tuple[np.ndarray, dict[str, Any]]:
         del seed  # Live environment is non-deterministic
         self._step_idx = 0
+        self._consecutive_outages = 0
+        self._last_all_probes_failed = False
         service = self._get_service()
         init_replicas = int(
             np.clip(
@@ -222,6 +233,7 @@ class DockerSwarmLiveEnv:
         return self.current_state.to_vector(self.mdp_config), {
             "state": self.current_state,
             "step": self._step_idx,
+            "consecutive_outages": self._consecutive_outages,
         }
 
     def step(self, action_idx: int) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
@@ -257,9 +269,28 @@ class DockerSwarmLiveEnv:
             was_clipped=was_clipped,
         )
 
-        # there is no terminal state in the continuous auto-scaling problem, only truncation by episode length
-        terminated = False
-        truncated = self._step_idx >= self.swarm_config.episode_length
+        if self._last_all_probes_failed:
+            self._consecutive_outages += 1
+        else:
+            self._consecutive_outages = 0
+
+        fatal_outage = (
+            self.swarm_config.max_consecutive_outages > 0
+            and self._consecutive_outages >= self.swarm_config.max_consecutive_outages
+        )
+        total_reward = breakdown.total
+        if fatal_outage:
+            total_reward -= self.swarm_config.outage_terminal_penalty
+            logger.error(
+                "Fatal outage on Swarm service '%s': all HTTP probes failed for %d consecutive steps. "
+                "Terminating episode with penalty -%.2f.",
+                self.swarm_config.service_name,
+                self._consecutive_outages,
+                self.swarm_config.outage_terminal_penalty,
+            )
+
+        terminated = fatal_outage
+        truncated = not terminated and self._step_idx >= self.swarm_config.episode_length
 
         info: dict[str, Any] = {
             "state": next_state,
@@ -272,5 +303,8 @@ class DockerSwarmLiveEnv:
             "cpu_util": next_state.cpu_util,
             "latency_ms": next_state.latency_ms,
             "req_rate": next_state.req_rate,
+            "all_probes_failed": self._last_all_probes_failed,
+            "consecutive_outages": self._consecutive_outages,
+            "fatal_outage": fatal_outage,
         }
-        return next_state.to_vector(self.mdp_config), breakdown.total, terminated, truncated, info
+        return next_state.to_vector(self.mdp_config), float(total_reward), terminated, truncated, info

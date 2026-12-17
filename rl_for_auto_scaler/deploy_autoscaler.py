@@ -113,17 +113,22 @@ def main() -> None:
             target_replicas,
         )
 
+        terminated = False
         if args.dry_run:
             time.sleep(args.step_interval)
             next_state = env.observe()
             next_obs = next_state.to_vector(mdp_cfg)
             reward = env.reward_fn.compute(next_state, actual_delta, False).total
         else:
-            next_obs, reward, _, _, info = env.step(action_idx)
+            next_obs, reward, terminated, _, info = env.step(action_idx)
             next_state = info["state"]
 
         if args.online_update and not args.dry_run:
-            agent.update(obs, action_idx, reward, next_obs, False)
+            agent.update(obs, action_idx, reward, next_obs, terminated)
+
+        if terminated:
+            logger.error("Fatal service outage detected. Stopping RL Auto-Scaler.")
+            break
 
         state = next_state
         obs = next_obs
