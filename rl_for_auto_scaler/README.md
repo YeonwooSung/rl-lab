@@ -153,17 +153,17 @@ rl_for_auto_scaler/
 
 ## 5. 빠른 시작 (로컬 시뮬레이터 학습 및 평가)
 
-워크스페이스 루트(`rl-lab/`)에서 실행합니다.
+워크스페이스 루트(`rl-lab/`)에서 실행합니다 (`uv` 환경 기준 `uv run python3 ...` 또는 `python3 ...`).
 
 ```bash
-# 1) PyTorch Double DQN 학습 (오프라인 Swarm 시뮬레이터)
-python3 -m rl_for_auto_scaler.train --agent dqn --episodes 300
+# 1) PyTorch Double DQN 학습 (오프라인 Swarm 시뮬레이터 → artifacts/best_dqn.pt 생성)
+uv run python3 -m rl_for_auto_scaler.train --agent dqn --episodes 300
 
 # 2) PyTorch Tabular Q-Learning 학습 (비교용)
-python3 -m rl_for_auto_scaler.train --agent tabular --episodes 500
+uv run python3 -m rl_for_auto_scaler.train --agent tabular --episodes 500
 
 # 3) 규칙 기반(Rule-Based) 베이스라인 vs RL 모델 비용/성능 비교 평가
-python3 -m rl_for_auto_scaler.evaluate \
+uv run python3 -m rl_for_auto_scaler.evaluate \
   --dqn-checkpoint rl_for_auto_scaler/artifacts/best_dqn.pt \
   --tabular-checkpoint rl_for_auto_scaler/artifacts/best_tabular.pt
 ```
@@ -172,30 +172,50 @@ python3 -m rl_for_auto_scaler.evaluate \
 
 ## 6. 실제 Docker Swarm 환경 배포 및 실행
 
+> [!IMPORTANT]
+> `rl_for_auto_scaler/artifacts/`는 `.gitignore`에 포함되어 있어 체크포인트 파일(`best_dqn.pt`)이 기본으로 존재하지 않습니다.
+> **먼저 1단계(사전 학습)를 실행해 체크포인트를 생성**하거나, 사전 학습 없이 바로 온라인 학습을 시작하려면 `--checkpoint`를 생략하고 `--online-update` 옵션을 사용하세요.
+
 ```bash
-# 1) Docker Swarm 초기화 (이미 활성화되어 있으면 생략)
+# 1) 오프라인 사전 학습으로 체크포인트(best_dqn.pt) 생성 (약 1분 소요)
+uv run python3 -m rl_for_auto_scaler.train --agent dqn --episodes 300
+
+# 2) Docker Swarm 초기화 (이미 활성화되어 있으면 생략)
 docker swarm init
 
-# 2) 샘플 웹 서비스 이미지 빌드
+# 3) 샘플 웹 서비스 이미지 빌드
 docker build -t rl-autoscaler-web:latest rl_for_auto_scaler/swarm_app
 
-# 3) Docker Swarm 스택 배포 (서비스명: rl_autoscaler_web)
+# 4) Docker Swarm 스택 배포 (서비스명: rl_autoscaler_web) 및 기동 대기
 docker stack deploy -c rl_for_auto_scaler/swarm_app/docker-stack.yml rl_autoscaler
+# REPLICAS가 2/2가 될 때까지 확인 (약 2~3초 소요)
 docker service ls
+```
 
-# 4) (별도 터미널) 동적 트래픽 부하 생성기 실행
-python3 rl_for_auto_scaler/swarm_app/load_generator.py --url http://localhost:8080/work --pattern wave
+서비스가 `2/2`로 기동된 뒤, **두 개의 터미널에서 동시에** 부하 생성기와 RL 오토스케일러를 실행합니다.
 
-# 5) 학습된 PyTorch DQN 모델로 실제 Docker Swarm 실시간 오토스케일링 실행
-python3 -m rl_for_auto_scaler.deploy_autoscaler \
+```bash
+# [터미널 A] 동적 트래픽 부하 생성기 실행
+uv run python3 rl_for_auto_scaler/swarm_app/load_generator.py \
+  --url http://localhost:8080/work --pattern wave --min-rps 10 --max-rps 120
+```
+
+```bash
+# [터미널 B] 학습된 PyTorch DQN 모델로 실제 Docker Swarm 실시간 오토스케일링 실행
+uv run python3 -m rl_for_auto_scaler.deploy_autoscaler \
   --agent dqn \
   --checkpoint rl_for_auto_scaler/artifacts/best_dqn.pt \
   --service-name rl_autoscaler_web \
   --service-url http://localhost:8080/work \
   --step-interval 10
 
-# (선택) 실제 Swarm 환경에서 온라인 Q-Learning 파인튜닝을 활성화하려면 --online-update 추가
+# (선택) 사전 학습 체크포인트 없이 바로 온라인 학습 시작:
+# uv run python3 -m rl_for_auto_scaler.deploy_autoscaler --agent dqn --online-update
 ```
+
+> **부하 튜닝 팁 (Apple Silicon / OrbStack 등 고성능 로컬 환경)**
+> 로컬 CPU가 빨라 `--max-rps 80`에서 p95 지연시간이 200ms 미만으로 유지되면 스케일업이 적게 발생할 수 있습니다.
+> 스케일업·다운 동작을 뚜렷하게 확인하려면 `load_generator.py`의 `--max-rps 150~200`으로 올리거나 `docker-stack.yml`의 `WORK_ITERATIONS`를 `60000` 이상으로 높여 테스트하세요.
 
 종료 후 스택 정리:
 ```bash
