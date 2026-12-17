@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import requests
 import torch
 
 from rl_for_auto_scaler.agents import DQNAgent, RuleBasedAutoScaler, TabularQAgent
@@ -221,3 +222,68 @@ def test_live_swarm_env_with_mocked_docker_and_http():
         assert terminated is False and truncated is False
         assert step_info["replicas"] == 3
         mock_service.scale.assert_called_once_with(3)
+
+
+def test_live_swarm_env_fatal_outage_termination():
+    mock_service = MagicMock()
+    mock_service.attrs = {"Spec": {"Mode": {"Replicated": {"Replicas": 2}}}}
+    mock_client = MagicMock()
+    mock_client.services.get.return_value = mock_service
+    mock_client.containers.list.return_value = []
+
+    fake_ok = MagicMock()
+    fake_ok.ok = True
+    fake_ok.headers = {"Content-Type": "application/json"}
+    fake_ok.json.return_value = {"rps": 40.0}
+
+    swarm_cfg = SwarmEnvConfig(
+        service_name="rl_autoscaler_web",
+        service_url="http://localhost:8080/work",
+        step_interval_sec=0.0,
+        probe_requests=3,
+        probe_timeout_sec=1.0,
+        episode_length=30,
+        max_consecutive_outages=10,
+        outage_terminal_penalty=20.0,
+    )
+
+    env = DockerSwarmLiveEnv(
+        mdp_config=MDPConfig(),
+        swarm_config=swarm_cfg,
+        docker_client=mock_client,
+    )
+
+    with patch("rl_for_auto_scaler.mdp.swarm_env.requests.get", return_value=fake_ok):
+        env.reset()
+
+    # 3 consecutive timeouts then 1 healthy recovery should reset outage counter to 0
+    with patch("rl_for_auto_scaler.mdp.swarm_env.requests.get", side_effect=requests.Timeout):
+        for expected in range(1, 4):
+            _, _, terminated, truncated, info = env.step(2)  # HOLD
+            assert terminated is False and truncated is False
+            assert info["all_probes_failed"] is True
+            assert info["consecutive_outages"] == expected
+            assert info["req_rate"] == 0.0
+
+    with patch("rl_for_auto_scaler.mdp.swarm_env.requests.get", return_value=fake_ok):
+        _, _, terminated, _, info = env.step(2)
+        assert terminated is False
+        assert info["all_probes_failed"] is False
+        assert info["consecutive_outages"] == 0
+
+    # 10 consecutive all-probe timeouts must trigger fatal failure termination + terminal penalty
+    reward_step_9 = 0.0
+    with patch("rl_for_auto_scaler.mdp.swarm_env.requests.get", side_effect=requests.Timeout):
+        for expected in range(1, 10):
+            _, reward, terminated, truncated, info = env.step(2)
+            assert terminated is False and truncated is False
+            assert info["consecutive_outages"] == expected
+            assert info["fatal_outage"] is False
+            reward_step_9 = reward
+
+        _, reward_step_10, terminated, truncated, info = env.step(2)
+        assert terminated is True
+        assert truncated is False
+        assert info["consecutive_outages"] == 10
+        assert info["fatal_outage"] is True
+        assert np.isclose(reward_step_10, reward_step_9 - swarm_cfg.outage_terminal_penalty, atol=1e-5)
