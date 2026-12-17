@@ -1,6 +1,6 @@
-# RL Auto-Scaler for Docker Swarm (PyTorch Q-Learning & MDP)
+# RL Auto-Scaler for Docker Swarm & Kubernetes (PyTorch Q-Learning & MDP)
 
-PyTorch 기반 **Q-Learning (Double DQN & Tabular Q-Learning)** 과 **마르코프 의사 결정 과정(MDP)** 을 이용해 Docker Swarm 서비스의 레플리카 수를 자동 스케일링하여 **인프라 비용(레플리카 수)을 최소화**하면서 **SLA 성능(응답 지연시간/CPU 여유율)을 유지·향상**시키는 강화학습 오토스케일러입니다.
+PyTorch 기반 **Q-Learning (Double DQN & Tabular Q-Learning)** 과 **마르코프 의사 결정 과정(MDP)** 을 이용해 **Docker Swarm** 및 **Kubernetes(Deployment)** 워크로드를 자동 스케일링하여 **실제 클라우드 자원 비용(vCPU·메모리·Spot 할인)** 을 최소화하면서 **SLA 성능(응답 지연시간/CPU 여유율)** 을 유지·향상시키는 강화학습 오토스케일러입니다.
 
 ---
 
@@ -19,9 +19,13 @@ $$\mathcal{M} = (\mathcal{S}, \mathcal{A}, P, R, \gamma)$$
 - **행동 공간 $\mathcal{A}$** (`ActionSpace`)
   - 이산 레플리카 증감 행동: `{-2, -1, 0, +1, +2}` (최소/최대 레플리카 범위로 클리핑)
 
-- **보상 함수 $R(s, a, s')$** (`RewardFunction`)
+- **보상 함수 $R(s, a, s')$** (`RewardFunction` + `ResourceCostModel`)
   - **성능(SLA) 항**: 응답 지연시간이 SLA 이하이면 보너스(`+1.0`), 초과 시 위반 페널티 및 초과 지연 비례 페널티, CPU 과부하(`> 80%`) 페널티
-  - **비용(Cost) 항**: 실행 중인 레플리카 비율에 비례하는 음의 보상 (`-w_cost * replicas / max_replicas`)
+  - **실제 자원 비용(Real Cost) 항 (방식 A — 정규화 비용 보상 + 실제 USD 리포팅)**:
+    - 레플리카별 할당 자원(`vCPU`, `Memory GiB`), 클라우드 시간당 단가(`aws_eks_fargate_seoul`, `aws_eks_fargate_us_east`, `gke_autopilot_seoul`, `azure_aks_koreacentral`, `custom`), Spot 노드 비율·할인율로 스텝당 실제 비용($) 계산:
+      $$\text{cost}_{\text{step}}(\$) = \text{replicas} \times (\text{vCPU} \cdot P_{\text{vcpu}} + \text{GiB} \cdot P_{\text{mem}}) \times (1 - r_{\text{spot}} d_{\text{spot}}) \times \frac{\Delta t}{3600}$$
+    - Q-러닝 학습 안정성을 위해 On-Demand 최대 레플리카 비용 대비 비율로 정규화(`-w_cost * cost_step / max_on_demand_cost_step`)하여 보상에 반영하고, 평가·운영 로그에는 실제 **시간당/월간 환산 비용($/mo)** 을 출력합니다.
+    - Kubernetes 환경에서는 Deployment의 실제 `resources.requests`와 Pod가 스케줄된 Node의 Spot/Preemptible 라벨을 자동 감지해 실시간 비용에 반영합니다.
   - **안정성(Stability) 항**: 불필요한 잦은 스케일링(Thrashing) 및 경계 초과 행동에 대한 소폭 페널티
 
 - **Q-Learning 업데이트 (PyTorch)**
@@ -130,9 +134,11 @@ Q-Values [Q(s, -2), Q(s, -1), Q(s, 0), Q(s, +1), Q(s, +2)]
 rl_for_auto_scaler/
 ├── config.py               # MDP, 시뮬레이터, Docker Swarm, DQN/Tabular 하이퍼파라미터
 ├── mdp/
+│   ├── cost_model.py       # 클라우드 vCPU/메모리 단가표 + Spot 할인 기반 실제 비용 모델 (USD)
 │   ├── definitions.py      # AutoScalerState, ActionSpace, RewardFunction, StateDiscretizer
-│   ├── simulator_env.py    # 오프라인 고속 학습용 Docker Swarm 시뮬레이터 (웜업 지연, 큐잉 지연, 트래픽 패턴)
-│   └── swarm_env.py        # 실제 Docker Swarm SDK 연동 환경 (service.scale, container stats, HTTP probe)
+│   ├── simulator_env.py    # 오프라인 고속 학습용 클러스터 시뮬레이터 (웜업 지연, 큐잉 지연, 트래픽 패턴)
+│   ├── swarm_env.py        # 실제 Docker Swarm SDK 연동 환경 (service.scale, container stats, HTTP probe)
+│   └── k8s_env.py          # 실제 Kubernetes 연동 환경 (Deployment scale, metrics-server, Spot 감지, HTTP probe)
 ├── agents/
 │   ├── base.py             # BaseAgent 인터페이스 및 임계값 기반 RuleBasedAutoScaler 베이스라인
 │   ├── dqn.py              # PyTorch Double DQN 에이전트 (QNetwork, ReplayBuffer)
@@ -142,6 +148,10 @@ rl_for_auto_scaler/
 │   ├── Dockerfile          # 샘플 서비스 컨테이너 이미지 정의
 │   ├── docker-stack.yml    # Docker Swarm Stack 배포 매니페스트
 │   └── load_generator.py   # 파형/버스트 트래픽 부하 생성기
+├── k8s_app/
+│   ├── deployment.yaml     # Kubernetes Deployment 매니페스트 (requests/limits, readiness/liveness probe)
+│   ├── service.yaml        # Kubernetes Service 매니페스트 (port 8080)
+│   └── rbac.yaml           # In-cluster 실행용 최소 권한 ServiceAccount / Role / RoleBinding
 ├── train.py                # 시뮬레이터 또는 라이브 Swarm 학습 스크립트
 ├── evaluate.py             # 학습된 RL 정책 vs 규칙 기반 베이스라인 비교 평가 및 차트 생성
 ├── deploy_autoscaler.py    # 학습된 모델을 실제 Docker Swarm에 적용하는 실시간 오토스케일러
@@ -224,7 +234,60 @@ docker stack rm rl_autoscaler
 
 ---
 
-## 7. 테스트 실행
+## 7. Kubernetes 환경 배포 및 실행
+
+OrbStack 내장 Kubernetes, `kind`, `minikube`, EKS, GKE 등 표준 Kubernetes 클러스터에서 동일하게 동작합니다.
+실시간 Pod CPU/메모리 수집을 위해 클러스터에 **`metrics-server`** 가 활성화되어 있어야 합니다.
+
+```bash
+# 1) 오프라인 사전 학습으로 체크포인트(best_dqn.pt) 생성 (아직 없는 경우)
+uv run python3 -m rl_for_auto_scaler.train \
+  --agent dqn --episodes 300 --cost-provider aws_eks_fargate_seoul
+
+# 2) 샘플 웹 서비스 이미지 빌드 (로컬 OrbStack/Docker 공유 이미지)
+docker build -t rl-autoscaler-web:latest rl_for_auto_scaler/swarm_app
+
+# 3) Kubernetes 매니페스트 배포 (Deployment + Service + RBAC)
+kubectl apply -f rl_for_auto_scaler/k8s_app/
+kubectl rollout status deployment/rl-autoscaler-web
+
+# 4) (필요 시) 서비스 포트 포워딩 (LoadBalancer localhost:8080 미지원 환경)
+# kubectl port-forward svc/rl-autoscaler-web 8080:8080
+```
+
+Deployment가 준비(`2/2`)되면 **두 개의 터미널에서 동시에** 부하 생성기와 K8s RL 오토스케일러를 실행합니다.
+
+```bash
+# [터미널 A] 동적 트래픽 부하 생성기 실행
+uv run python3 rl_for_auto_scaler/swarm_app/load_generator.py \
+  --url http://localhost:8080/work --pattern wave --min-rps 10 --max-rps 120
+```
+
+```bash
+# [터미널 B] Kubernetes Deployment 실시간 RL 오토스케일링 실행
+uv run python3 -m rl_for_auto_scaler.deploy_autoscaler \
+  --backend k8s \
+  --agent dqn \
+  --checkpoint rl_for_auto_scaler/artifacts/best_dqn.pt \
+  --namespace default \
+  --deployment-name rl-autoscaler-web \
+  --pod-selector app=rl-autoscaler-web \
+  --service-url http://localhost:8080/work \
+  --cost-provider aws_eks_fargate_seoul \
+  --step-interval 15
+
+# (선택) Kubernetes 라이브 환경에서 직접 온라인 학습:
+# uv run python3 -m rl_for_auto_scaler.train --env k8s --agent dqn --episodes 10 --step-interval 15
+```
+
+종료 후 리소스 정리:
+```bash
+kubectl delete -f rl_for_auto_scaler/k8s_app/
+```
+
+---
+
+## 8. 테스트 실행
 
 ```bash
 python3 -m pytest rl_for_auto_scaler/tests/test_autoscaler.py -v
