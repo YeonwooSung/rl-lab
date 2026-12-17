@@ -32,7 +32,97 @@ $$\mathcal{M} = (\mathcal{S}, \mathcal{A}, P, R, \gamma)$$
 
 ---
 
-## 2. 디렉토리 구조
+## 2. 모델 구조 (Model Architecture)
+
+동일한 MDP 인터페이스(`BaseAgent`) 위에서 두 가지 PyTorch 기반 Q-Learning 모델과 규칙 기반 비교 기준선(Baseline)을 제공합니다.
+
+### 2.1 PyTorch Double DQN (`agents/dqn.py`)
+
+연속 상태 벡터 $s \in [0, 1]^6$을 입력받아 각 스케일링 행동 $a \in \{-2, -1, 0, +1, +2\}$의 기대 누적 보상 $Q_\theta(s, a)$를 추정하는 신경망 구조입니다.
+
+```text
+State Vector s (dim=6)
+  │  [replicas_norm, cpu_norm, mem_norm, latency_ratio, req_norm, req_trend]
+  ▼
+Linear(6 → 128) + ReLU      (Kaiming Uniform 초기화)
+  ▼
+Linear(128 → 128) + ReLU    (Kaiming Uniform 초기화)
+  ▼
+Linear(128 → 5)
+  ▼
+Q-Values [Q(s, -2), Q(s, -1), Q(s, 0), Q(s, +1), Q(s, +2)]
+  └─▶ argmax_a Q(s, a)  (추론 시 최적 스케일링 행동 선택)
+```
+
+- **이중 네트워크(Online / Target Network)**:
+  - **Online Network ($Q_\theta$)**: 매 스텝 행동 선택과 경사 하강법 업데이트에 사용
+  - **Target Network ($Q_{\theta^-}$)**: TD 타깃 계산에 사용하여 Q값 과대추정 및 발산 방지
+  - **Polyak Soft Update**: 매 그래디언트 스텝마다 $\theta^- \leftarrow (1 - \tau)\theta^- + \tau\theta$ ($\tau = 0.005$)로 부드럽게 동기화
+- **Experience Replay Buffer (`ReplayBuffer`)**:
+  - 최근 전이 $(s, a, r, s', \text{done})$를 FIFO 버퍼(최대 `50,000`개)에 저장 후 무작위 미니배치(`batch_size=64`) 샘플링으로 샘플 간 시간적 상관관계 제거
+- **손실 함수 및 최적화**:
+  - `Smooth L1 (Huber) Loss` + `Adam(lr=5e-4)` + Gradient Norm Clipping(`max_norm=5.0`)
+
+| 항목 | 기본값 (`DQNConfig`) | 설명 |
+| :--- | :--- | :--- |
+| `hidden_dims` | `(128, 128)` | 은닉층 차원 |
+| `learning_rate` | `5e-4` | Adam 학습률 |
+| `gamma` | `0.96` | 미래 보상 할인율 |
+| `batch_size` / `buffer_capacity` | `64` / `50,000` | 리플레이 미니배치 및 버퍼 크기 |
+| `min_buffer_size` | `500` | 학습 시작 전 최소 경험 수집량 |
+| `tau` | `0.005` | Target Network Polyak 소프트 업데이트 계수 |
+| `epsilon_start` → `epsilon_end` | `1.0` → `0.05` | $\epsilon$-greedy 탐험률 선형 감쇠 범위 |
+
+### 2.2 PyTorch Tabular Q-Learning (`agents/tabular_q.py`)
+
+- **상태 이산화 (`StateDiscretizer`)**: 6차원 연속 상태를 각 차원별 `(5, 5, 3, 4, 5, 3)` 구간으로 분할하여 총 `4,500`개의 이산 상태 인덱스로 매핑합니다.
+- **Q-Table 텐서**: `torch.zeros((4500, 5), dtype=torch.float32)` 테이블에 표준 Q-Learning 벨만 업데이트를 직접 적용합니다.
+
+### 2.3 Rule-Based Auto-Scaler (`agents/base.py`)
+
+- RL 모델 성능 비교용 임계값 기반 베이스라인입니다 (`CPU >= 92%` 또는 지연시간 `>= 1.25×SLA` 시 `+2`, `CPU >= 72%` 또는 `>= 0.85×SLA` 시 `+1`, `CPU <= 32%` 및 지연시간 `<= 0.55×SLA` 시 `-1`).
+
+---
+
+## 3. 학습 루프 (Training Loop)
+
+학습 루프는 `train.py`에 구현되어 있으며, 시뮬레이터(`--env simulator`)와 실제 Docker Swarm(`--env swarm`) 모두 동일한 인터페이스로 동작합니다.
+
+```text
+[초기화] 환경(Simulator/Swarm) & 에이전트(DQN/Tabular) 생성 → Rule-Based 기준 성능 측정
+   │
+   ▼
+[외부 루프: for episode in 1..episodes]
+   │  obs = env.reset()  (새 트래픽 패턴 및 초기 레플리카 설정)
+   │
+   ├─▶ [내부 스텝 루프: while not done] (기본 200 steps)
+   │      1. 행동 선택: action = agent.select_action(obs, deterministic=False)   # ε-greedy
+   │      2. 환경 전이: next_obs, reward, terminated, truncated, info = env.step(action)
+   │      3. Q-업데이트: agent.update(obs, action, reward, next_obs, terminated)
+   │           ├─ (DQN) 버퍼 저장 → 미니배치 샘플링 → Double DQN 타깃 → Huber Loss → Soft Sync
+   │           └─ (Tabular) 상태 이산화 → Q-Table 벨만 업데이트
+   │      4. 상태 갱신: obs = next_obs, 보상/레플리카/SLA 위반/지연시간 누적
+   │
+   ├─▶ 에피소드 지표 기록 (return, mean_replicas, sla_violation_pct, latency, loss, epsilon)
+   │
+   └─▶ [주기적 검증: 매 eval_interval 에피소드]
+          고정 검증 시나리오에서 deterministic=True(ε=0) 평가
+          → 최고 검증 보상 갱신 시 best_{agent}.pt 저장
+   │
+   ▼
+[학습 종료] last_{agent}.pt, history_{agent}.json, training_curves_{agent}.png 저장
+```
+
+### 핵심 설계 포인트
+
+1. **Truncation 시 부트스트래핑 유지**: 오토스케일링은 종료 상태가 없는 연속 운영 문제이므로, 고정 에피소드 길이 도달(`truncated=True`) 시에도 `update()`에 `terminated=False`를 전달하여 다음 상태 가치 $\gamma Q(s', a')$가 끊기지 않고 정확히 추정되도록 합니다.
+2. **선형 $\epsilon$-greedy 탐험 감쇠**: 전체 학습 스텝의 약 55%(DQN) / 65%(Tabular) 동안 $\epsilon$을 `1.0`에서 `0.05`로 선형 감소시켜 초기에는 다양한 레플리카·트래픽 조합을 폭넓게 탐험하고 후반에는 학습된 정책을 정교화합니다.
+3. **고정 시드 검증 및 Best 체크포인트 선별**: 학습 중 탐험 노이즈와 무관하게 공정한 정책 품질을 판단하기 위해, 매 `eval_interval`(기본 25) 에피소드마다 고정 시드의 5개 검증 트래픽 시나리오에서 결정적 정책으로 평가하여 최고 성능 모델(`best_{agent}.pt`)을 자동 보관합니다.
+4. **실시간 온라인 파인튜닝 지원**: `deploy_autoscaler.py --online-update` 옵션을 사용하면 실제 Docker Swarm 운영 중에도 동일한 `select_action → env.step → agent.update` 루프로 온라인 추가 학습 후 체크포인트를 갱신할 수 있습니다.
+
+---
+
+## 4. 디렉토리 구조
 
 ```text
 rl_for_auto_scaler/
@@ -59,7 +149,7 @@ rl_for_auto_scaler/
 
 ---
 
-## 3. 빠른 시작 (로컬 시뮬레이터 학습 및 평가)
+## 5. 빠른 시작 (로컬 시뮬레이터 학습 및 평가)
 
 워크스페이스 루트(`rl-lab/`)에서 실행합니다.
 
@@ -78,7 +168,7 @@ python3 -m rl_for_auto_scaler.evaluate \
 
 ---
 
-## 4. 실제 Docker Swarm 환경 배포 및 실행
+## 6. 실제 Docker Swarm 환경 배포 및 실행
 
 ```bash
 # 1) Docker Swarm 초기화 (이미 활성화되어 있으면 생략)
@@ -112,7 +202,7 @@ docker stack rm rl_autoscaler
 
 ---
 
-## 5. 테스트 실행
+## 7. 테스트 실행
 
 ```bash
 python3 -m pytest rl_for_auto_scaler/tests/test_autoscaler.py -v
