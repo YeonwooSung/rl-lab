@@ -49,7 +49,19 @@ def run_load(url: str, duration: float, min_rps: float, max_rps: float, pattern:
                     return None
                 return None
 
-            for res in pool.map(_hit, range(target_rps)):
+            # Pace request dispatch across the 1s window to avoid artificial SYN micro-bursts
+            # while still opening fresh connections so Docker Swarm's L4 routing mesh balances across replicas.
+            interval = 1.0 / target_rps
+            futures = []
+            for idx in range(target_rps):
+                futures.append(pool.submit(_hit, idx))
+                target_next = window_start + (idx + 1) * interval
+                sleep_step = target_next - time.monotonic()
+                if sleep_step > 0:
+                    time.sleep(sleep_step)
+
+            for fut in futures:
+                res = fut.result()
                 if res is None:
                     errors += 1
                 else:

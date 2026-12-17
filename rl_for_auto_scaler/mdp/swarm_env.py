@@ -87,8 +87,31 @@ class DockerSwarmLiveEnv:
             service.update(mode={"Replicated": {"Replicas": target_replicas}})
 
     @staticmethod
-    def _parse_container_stats(stats: dict[str, Any]) -> tuple[float, float]:
-        """Compute (cpu_util, mem_util) from a Docker container stats snapshot."""
+    def _extract_cpu_limit_cores(container: Any) -> float:
+        """Extract configured CPU core limit from Docker container HostConfig (defaults to 1.0)."""
+        attrs = getattr(container, "attrs", None)
+        if not isinstance(attrs, dict):
+            return 1.0
+        host_cfg = attrs.get("HostConfig")
+        if not isinstance(host_cfg, dict):
+            return 1.0
+
+        nano_cpus = host_cfg.get("NanoCpus") or 0
+        if isinstance(nano_cpus, (int, float)) and nano_cpus > 0:
+            return float(nano_cpus) / 1e9
+
+        cpu_quota = host_cfg.get("CpuQuota") or 0
+        cpu_period = host_cfg.get("CpuPeriod") or 0
+        if isinstance(cpu_quota, (int, float)) and isinstance(cpu_period, (int, float)):
+            if cpu_quota > 0 and cpu_period > 0:
+                return float(cpu_quota) / float(cpu_period)
+        return 1.0
+
+    @staticmethod
+    def _parse_container_stats(
+        stats: dict[str, Any], cpu_limit_cores: float = 1.0
+    ) -> tuple[float, float]:
+        """Compute (cpu_util, mem_util) normalized against container resource limits."""
         cpu_stats = stats.get("cpu_stats", {})
         precpu_stats = stats.get("precpu_stats", {})
 
@@ -105,8 +128,8 @@ class DockerSwarmLiveEnv:
             or 1
         )
         if system_delta > 0.0 and cpu_delta >= 0.0:
-            # Normalized to 0.0 ~ 1.0+ per single vCPU limit (assuming 1 CPU or scaled by online_cpus)
-            cpu_util = (cpu_delta / system_delta) * float(online_cpus)
+            cores_used = (cpu_delta / system_delta) * float(online_cpus)
+            cpu_util = cores_used / max(cpu_limit_cores, 1e-3)
         else:
             cpu_util = 0.0
 
@@ -135,7 +158,8 @@ class DockerSwarmLiveEnv:
         for container in containers:
             try:
                 snapshot = container.stats(stream=False)
-                cpu_u, mem_u = self._parse_container_stats(snapshot)
+                cpu_limit = self._extract_cpu_limit_cores(container)
+                cpu_u, mem_u = self._parse_container_stats(snapshot, cpu_limit_cores=cpu_limit)
                 cpu_vals.append(cpu_u)
                 mem_vals.append(mem_u)
             except Exception as exc:  # pragma: no cover - defensive during rolling restarts
@@ -145,8 +169,8 @@ class DockerSwarmLiveEnv:
             return 0.0, 0.0
         return float(np.mean(cpu_vals)), float(np.mean(mem_vals))
 
-    def _probe_http_metrics(self) -> tuple[float, float, bool]:
-        """Send concurrent HTTP requests to measure p95 latency (ms), RPS, and total outage flag."""
+    def _probe_http_metrics(self, replicas: int = 1) -> tuple[float, float, bool]:
+        """Send concurrent HTTP requests to measure p95 latency (ms), total RPS, and outage flag."""
         url = self.swarm_config.service_url
         n_req = max(1, self.swarm_config.probe_requests)
         timeout = self.swarm_config.probe_timeout_sec
@@ -184,8 +208,8 @@ class DockerSwarmLiveEnv:
         if all_probes_failed:
             estimated_rps = 0.0
         elif reported_rps_vals:
-            # Aggregate per-replica RPS estimate if service reports it
-            estimated_rps = float(np.mean(reported_rps_vals))
+            # Each replica tracks its own local RPS, so scale by active replica count for cluster RPS
+            estimated_rps = float(np.mean(reported_rps_vals)) * max(1, replicas)
         else:
             estimated_rps = float((n_req - failed_probes) / wall_sec)
         return p95_latency, estimated_rps, all_probes_failed
@@ -195,7 +219,7 @@ class DockerSwarmLiveEnv:
         service = self._get_service()
         replicas = self._get_current_replicas(service)
         cpu_util, mem_util = self._collect_container_utilization()
-        latency_ms, req_rate, all_probes_failed = self._probe_http_metrics()
+        latency_ms, req_rate, all_probes_failed = self._probe_http_metrics(replicas=replicas)
         self._last_all_probes_failed = all_probes_failed
         req_trend = float(
             (req_rate - self._prev_rps) / max(self.mdp_config.max_expected_rps, 1.0)
